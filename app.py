@@ -17,8 +17,7 @@ def snapshot(lat,lon,offset=0):
     if not (-90<=lat<=90 and -180<=lon<=180): raise ValueError('Invalid coordinates.')
     t=clock(offset); db.expire(t)
     shops=db.nearby(lat,lon)
-    for s in shops:
-        s['slots']=[{'time':v.isoformat(),'label':v.strftime('%I:%M %p'),'spaces':db.CAPACITY-db.slot_count(s['id'],v)} for v in db.slots(t) if db.slot_count(s['id'],v)<db.CAPACITY]
+    for s in shops: s['travel_minutes']=db.travel_minutes(s['distance'])
     orders=db.orders(customer=CUSTOMER)
     for o in orders:
         o['lines']=db.rows('SELECT * FROM lines WHERE code=?',(o['code'],))
@@ -27,7 +26,7 @@ def snapshot(lat,lon,offset=0):
         v['products']=db.rows('SELECT * FROM products WHERE shop=? ORDER BY name',(v['id'],))
         v['orders']=db.orders(shop=v['id'])
         for o in v['orders']: o['lines']=db.rows('SELECT * FROM lines WHERE code=?',(o['code'],))
-    return {'shops':shops,'orders':orders,'vendors':vendors,'clock':t.isoformat(),'deposit':db.DEPOSIT,'grace':db.GRACE}
+    return {'shops':shops,'orders':orders,'vendors':vendors,'clock':t.isoformat(),'late_rate':db.LATE_RATE,'grace':db.GRACE}
 
 class Handler(BaseHTTPRequestHandler):
     def send(self, data, status=200, mime='application/json; charset=utf-8'):
@@ -37,6 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         url=urlparse(self.path)
         try:
             if url.path=='/': return self.send((ROOT/'index.html').read_bytes(),mime='text/html; charset=utf-8')
+            if url.path=='/sw.js': return self.send((ROOT/'sw.js').read_bytes(),mime='text/javascript; charset=utf-8')
             if url.path=='/api/state':
                 q=parse_qs(url.query); return self.send(snapshot(float(q.get('lat',[db.DEMO_CENTER[0]])[0]),float(q.get('lon',[db.DEMO_CENTER[1]])[0]),q.get('offset',[0])[0]))
             self.send({'error':'Not found'},404)
@@ -48,11 +48,12 @@ class Handler(BaseHTTPRequestHandler):
             if length>100000: raise ValueError('Request too large.')
             d=json.loads(self.rfile.read(length)); t=clock(d.get('offset',0))
             if self.path=='/api/reserve':
-                if d.get('consent') is not True: raise ValueError('Accept the simulated deposit policy first.')
-                slot=datetime.fromisoformat(d['slot']); sid=int(d['shop']); lat=float(d['lat']); lon=float(d['lon'])
-                if sid not in [s['id'] for s in db.nearby(lat,lon)]: raise ValueError('Shop is outside the current 5 km area.')
-                if slot not in db.slots(t): raise ValueError('Select an available upcoming slot.')
-                code=db.reserve(CUSTOMER,sid,{int(k):v for k,v in d['basket'].items()},slot,t); self.send({'code':code})
+                if d.get('consent') is not True: raise ValueError('Accept the simulated late-fee policy first.')
+                sid=int(d['shop']); lat=float(d['lat']); lon=float(d['lon'])
+                if not (-90<=lat<=90 and -180<=lon<=180): raise ValueError('Invalid coordinates.')
+                shop=next((s for s in db.nearby(lat,lon) if s['id']==sid),None)
+                if not shop: raise ValueError('Shop is outside the current 5 km area.')
+                code=db.reserve(CUSTOMER,sid,{int(k):v for k,v in d['basket'].items()},shop['distance'],t); self.send({'code':code})
             elif self.path=='/api/action':
                 a=d['action']; db.action(d['code'],a,customer=CUSTOMER if a=='customer_cancel' else None,shop=int(d['shop']) if a!='customer_cancel' else None,clock=t); self.send({'ok':True})
             elif self.path=='/api/stock':

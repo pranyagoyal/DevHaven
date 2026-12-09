@@ -3,14 +3,15 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from math import radians, sin, cos, asin, sqrt
+from math import radians, sin, cos, asin, sqrt, ceil
 import secrets
 
 IST = timezone(timedelta(hours=5, minutes=30))
-DB = Path(__file__).with_name('picklocal.sqlite3')
-DEPOSIT = 5
-CAPACITY = 3
+DB = Path(__file__).with_name('picklocal_v4.sqlite3')
 GRACE = 10
+WALK_KMH = 4
+LATE_RATE = 1
+PENDING_LIMIT = 30
 DEMO_CENTER = (28.545, 77.273)
 
 def now():
@@ -37,23 +38,25 @@ def init():
         c.executescript('''
         CREATE TABLE IF NOT EXISTS shops(id INTEGER PRIMARY KEY, name TEXT, category TEXT, lat REAL, lon REAL);
         CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, shop INTEGER REFERENCES shops(id), name TEXT, price INTEGER CHECK(price>=0), stock INTEGER CHECK(stock>=0));
-        CREATE TABLE IF NOT EXISTS orders(code TEXT PRIMARY KEY, customer TEXT, shop INTEGER REFERENCES shops(id), slot TEXT, total INTEGER, deposit INTEGER, status TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS orders(code TEXT PRIMARY KEY, customer TEXT, shop INTEGER REFERENCES shops(id), distance REAL, travel_minutes INTEGER, total INTEGER, status TEXT, created TEXT, accepted_at TEXT, deadline TEXT, collected_at TEXT, final_fee INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS lines(code TEXT REFERENCES orders(code), product INTEGER REFERENCES products(id), name TEXT, qty INTEGER, price INTEGER, PRIMARY KEY(code,product));
         ''')
         c.execute('BEGIN IMMEDIATE')
-        # Existing v2 reservations were already confirmed.
-        c.execute("UPDATE orders SET status='Accepted' WHERE status='Reserved'")
         if c.execute('SELECT COUNT(*) FROM shops').fetchone()[0]: return
         c.executemany('INSERT INTO shops VALUES(?,?,?,?,?)', [(1,'Sunrise Kirana','Groceries',28.549,77.277),(2,'Paper & Pen','Stationery',28.556,77.265),(3,'Daily Basket','Groceries',28.535,77.291),(4,'Fresh Crust','Bakery',28.570,77.269),(5,'Faraway Mart','Groceries',28.640,77.300)])
         c.executemany('INSERT INTO products VALUES(?,?,?,?,?)', [(1,1,'Milk (500 ml)',30,15),(2,1,'Bread',45,8),(3,1,'Biscuits',20,20),(4,1,'Rice (1 kg)',75,10),(5,2,'Notebook',45,12),(6,2,'Pen',10,30),(7,2,'Pencil',5,25),(8,3,'Milk (500 ml)',28,9),(9,3,'Bread',42,6),(10,3,'Biscuits',22,15),(11,4,'Bread',50,8),(12,4,'Muffin',35,12),(13,5,'Milk (500 ml)',26,15)])
 
+def travel_minutes(km):
+    return max(1, ceil(km / WALK_KMH * 60))
+
+def late_fee(deadline, clock):
+    if not deadline: return 0
+    return max(0, int((clock-datetime.fromisoformat(deadline)).total_seconds()//60))*LATE_RATE
+
 def expire_locked(c, clock):
-    for r in c.execute("SELECT * FROM orders WHERE status IN ('Pending','Accepted','Ready')").fetchall():
-        if r['status']=='Pending' and clock >= datetime.fromisoformat(r['slot']):
-            finish_locked(c,r['code'],'Expired — not accepted; deposit refunded')
-        elif clock > datetime.fromisoformat(r['slot'])+timedelta(minutes=GRACE):
-            # If vendor never marked it ready, refund rather than penalize customer.
-            finish_locked(c,r['code'],'Expired — deposit forfeited' if r['status']=='Ready' else 'Expired — deposit refunded')
+    for r in c.execute("SELECT * FROM orders WHERE status='Pending'").fetchall():
+        if clock >= datetime.fromisoformat(r['created']) + timedelta(minutes=PENDING_LIMIT):
+            finish_locked(c,r['code'],'Expired — no response')
 
 def finish_locked(c, code, status):
     for line in c.execute('SELECT * FROM lines WHERE code=?',(code,)).fetchall():
@@ -80,24 +83,13 @@ def nearby(lat,lon,query='',category='All categories'):
         if products: results.append(dict(s, distance=d, products=products))
     return sorted(results,key=lambda s:s['distance'])
 
-def slots(clock=None):
-    t=clock or now()
-    start=t.replace(second=0,microsecond=0)+timedelta(minutes=15-t.minute%15)
-    return [start+timedelta(minutes=15*i) for i in range(12)]
-
-def slot_count(shop,slot):
-    return rows("SELECT COUNT(*) AS n FROM orders WHERE shop=? AND slot=? AND status IN ('Pending','Accepted','Ready','Collected')",(shop,slot.isoformat()))[0]['n']
-
-def reserve(customer,shop,basket,slot,clock=None):
+def reserve(customer,shop,basket,km,clock=None):
     clock=clock or now()
     if not basket or any(type(q)!=int or q<=0 for q in basket.values()): raise ValueError('Choose at least one valid item.')
-    if slot<=clock or slot.minute%15 or slot.second or slot.microsecond: raise ValueError('Choose a future pickup slot.')
-    # Commit expiry independently, even if a new booking is rejected.
+    if not 0<=km<=5: raise ValueError('Shop must be within 5 km.')
     expire(clock)
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        n=c.execute("SELECT COUNT(*) FROM orders WHERE shop=? AND slot=? AND status IN ('Pending','Accepted','Ready','Collected')",(shop,slot.isoformat())).fetchone()[0]
-        if n>=CAPACITY: raise ValueError('This slot is full. Select another.')
         items=[]
         for pid,q in basket.items():
             p=c.execute('SELECT * FROM products WHERE id=? AND shop=?',(pid,shop)).fetchone()
@@ -105,7 +97,7 @@ def reserve(customer,shop,basket,slot,clock=None):
             items.append((p,q))
         total=sum(p['price']*q for p,q in items)
         code=secrets.token_hex(3).upper()
-        c.execute('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?)',(code,customer,shop,slot.isoformat(),total,min(DEPOSIT,total),'Pending',clock.isoformat()))
+        c.execute('INSERT INTO orders(code,customer,shop,distance,travel_minutes,total,status,created) VALUES(?,?,?,?,?,?,?,?)',(code,customer,shop,km,travel_minutes(km),total,'Pending',clock.isoformat()))
         for p,q in items:
             c.execute('UPDATE products SET stock=stock-? WHERE id=?',(q,p['id']))
             c.execute('INSERT INTO lines VALUES(?,?,?,?,?)',(code,p['id'],p['name'],q,p['price']))
@@ -124,19 +116,21 @@ def action(code,act,customer=None,shop=None,clock=None):
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
         r=c.execute('SELECT * FROM orders WHERE code=?',(code,)).fetchone()
-        if not r or r['status'] not in ('Pending','Accepted','Ready'): raise ValueError('Reservation is no longer active.')
+        if not r or r['status'] not in ('Pending','Accepted'): raise ValueError('Reservation is no longer active.')
         if act=='customer_cancel':
             if r['customer']!=customer: raise ValueError('Not your reservation.')
-            if clock>=datetime.fromisoformat(r['slot']): raise ValueError('The pickup window has started; contact the vendor.')
-            finish_locked(c,code,'Cancelled — deposit refunded')
+            if r['status']!='Pending': raise ValueError('Order already accepted; contact the vendor to cancel.')
+            finish_locked(c,code,'Cancelled')
         else:
             if r['shop']!=shop: raise ValueError('Wrong shop or pickup code.')
-            if act=='accept' and r['status']=='Pending': c.execute("UPDATE orders SET status='Accepted' WHERE code=?",(code,))
-            elif act=='reject' and r['status']=='Pending': finish_locked(c,code,'Rejected — deposit refunded')
-            elif act=='ready' and r['status']=='Accepted': c.execute("UPDATE orders SET status='Ready' WHERE code=?",(code,))
-            elif act=='collect' and r['status']=='Ready': c.execute("UPDATE orders SET status='Collected' WHERE code=?",(code,))
-            elif act=='vendor_cancel': finish_locked(c,code,'Vendor cancelled — deposit refunded')
-            else: raise ValueError('Action not allowed for this order status. Accept before marking ready; mark ready before collecting.')
+            if act=='accept' and r['status']=='Pending':
+                deadline=clock+timedelta(minutes=r['travel_minutes']+GRACE)
+                c.execute("UPDATE orders SET status='Accepted', accepted_at=?, deadline=? WHERE code=?",(clock.isoformat(),deadline.isoformat(),code))
+            elif act=='reject' and r['status']=='Pending': finish_locked(c,code,'Rejected')
+            elif act=='collect' and r['status']=='Accepted':
+                c.execute("UPDATE orders SET status='Collected', collected_at=?, final_fee=? WHERE code=?",(clock.isoformat(),late_fee(r['deadline'],clock),code))
+            elif act=='vendor_cancel': finish_locked(c,code,'Vendor cancelled')
+            else: raise ValueError('Action not allowed for this order status. Accept the order before collecting.')
 
 def update_stock(shop,pid,qty):
     if type(qty)!=int or qty<0: raise ValueError('Stock must be nonnegative.')
