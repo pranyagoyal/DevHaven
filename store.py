@@ -90,36 +90,47 @@ def nearby(lat,lon,query='',category='All categories'):
     return sorted(results,key=lambda s:s['distance'])
 
 def reserve(customer,shop,basket,km,clock=None,cancel_pending=()):
+    return reserve_many(customer,[(shop,basket,km)],clock,cancel_pending)[0]
+
+def reserve_many(customer,groups,clock=None,cancel_pending=()):
+    """All shop orders succeed together, or none do. Each has its own pickup code."""
     clock=clock or now()
-    if not basket or any(type(q)!=int or q<=0 for q in basket.values()): raise ValueError('Choose at least one valid item.')
-    if not 0<=km<=5: raise ValueError('Shop must be within 5 km.')
+    if not groups or len({g[0] for g in groups})!=len(groups): raise ValueError('Choose at least one basket and only one basket per store.')
     expire(clock)
     with connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        items=[]
-        for pid,q in basket.items():
-            p=c.execute('SELECT * FROM products WHERE id=? AND shop=?',(pid,shop)).fetchone()
-            if not p or p['stock']<q: raise ValueError('Stock changed. Refresh and try again.')
-            items.append((p,q))
-        # Check and replace overlapping active orders under the same write lock.
-        # Match catalogue names across shops (not shop-specific product IDs).
-        names={p['name'].strip().casefold() for p,q in items}
-        conflicts={}
-        for r in c.execute("SELECT o.code,o.status,l.name FROM orders o JOIN lines l ON l.code=o.code WHERE o.customer=? AND o.shop<>? AND o.status IN ('Pending','Accepted')",(customer,shop)):
-            if r['name'].strip().casefold() in names: conflicts[r['code']]=r['status']
+        prepared=[]; owners={}; conflicts={}
+        for shop,basket,km in groups:
+            if not basket or any(type(q)!=int or q<=0 for q in basket.values()): raise ValueError('Choose at least one valid item per store.')
+            if not 0<=km<=5: raise ValueError('Shop must be within 5 km.')
+            items=[]
+            for pid,q in basket.items():
+                p=c.execute('SELECT * FROM products WHERE id=? AND shop=?',(pid,shop)).fetchone()
+                if not p or p['stock']<q: raise ValueError('Stock changed. Refresh and try again.')
+                name=p['name'].strip().casefold()
+                if name in owners and owners[name]!=shop: raise ValueError('Same product in different stores. Choose one store for each product.')
+                owners[name]=shop; items.append((p,q))
+            prepared.append((shop,km,items))
+        for r in c.execute("SELECT o.code,o.shop,o.status,l.name FROM orders o JOIN lines l ON l.code=o.code WHERE o.customer=? AND o.status IN ('Pending','Accepted')",(customer,)):
+            name=r['name'].strip().casefold()
+            if name in owners and owners[name]!=r['shop']: conflicts[r['code']]=r['status']
         if any(status=='Accepted' for status in conflicts.values()):
             raise ValueError('A different store has already accepted these items. Check My reservations and contact that vendor before reordering.')
         if set(cancel_pending)!=set(conflicts):
             raise ValueError('An overlapping pending order exists (or its status changed). Review My reservations and confirm cancellation before ordering again.')
         for code in conflicts:
             finish_locked(c,code,'Cancelled')
-        total=sum(p['price']*q for p,q in items)
-        code=secrets.token_hex(3).upper()
-        c.execute('INSERT INTO orders(code,customer,shop,distance,travel_minutes,total,status,created) VALUES(?,?,?,?,?,?,?,?)',(code,customer,shop,km,travel_minutes(km),total,'Pending',clock.isoformat()))
-        for p,q in items:
-            c.execute('UPDATE products SET stock=stock-? WHERE id=?',(q,p['id']))
-            c.execute('INSERT INTO lines VALUES(?,?,?,?,?)',(code,p['id'],p['name'],q,p['price']))
-        return code
+        codes=[]
+        for shop,km,items in prepared:
+            total=sum(p['price']*q for p,q in items)
+            code=secrets.token_hex(3).upper()
+            while c.execute('SELECT 1 FROM orders WHERE code=?',(code,)).fetchone(): code=secrets.token_hex(3).upper()
+            c.execute('INSERT INTO orders(code,customer,shop,distance,travel_minutes,total,status,created) VALUES(?,?,?,?,?,?,?,?)',(code,customer,shop,km,travel_minutes(km),total,'Pending',clock.isoformat()))
+            for p,q in items:
+                c.execute('UPDATE products SET stock=stock-? WHERE id=?',(q,p['id']))
+                c.execute('INSERT INTO lines VALUES(?,?,?,?,?)',(code,p['id'],p['name'],q,p['price']))
+            codes.append(code)
+        return codes
 
 def orders(customer=None,shop=None):
     sql='SELECT o.*, s.name AS shop_name FROM orders o JOIN shops s ON s.id=o.shop'

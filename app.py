@@ -40,7 +40,7 @@ def snapshot(lat,lon):
     for v in vendors:
         v['products']=db.rows('SELECT * FROM products WHERE shop=? ORDER BY name',(v['id'],))
         v['orders']=[decorate_order(o,t) for o in db.orders(shop=v['id'])]
-    return {'shops':shops,'orders':orders,'vendors':vendors,'clock':t.isoformat(),'late_rate':db.LATE_RATE,'grace':db.GRACE,'late_wait':db.LATE_WAIT,'response_limit':db.RESPONSE_LIMIT,'demo_offset':DEMO_OFFSET,'version':'8.0'}
+    return {'shops':shops,'orders':orders,'vendors':vendors,'clock':t.isoformat(),'late_rate':db.LATE_RATE,'grace':db.GRACE,'late_wait':db.LATE_WAIT,'response_limit':db.RESPONSE_LIMIT,'demo_offset':DEMO_OFFSET,'version':'9.0'}
 
 class Handler(BaseHTTPRequestHandler):
     def send(self, data, status=200, mime='application/json; charset=utf-8'):
@@ -63,15 +63,22 @@ class Handler(BaseHTTPRequestHandler):
             d=json.loads(self.rfile.read(length)); t=clock()
             if self.path=='/api/demo-clock':
                 self.send({'offset':advance_clock(d['delta'])})
-            elif self.path=='/api/reserve':
+            elif self.path in ('/api/reserve','/api/reserve-many'):
                 if d.get('consent') is not True: raise ValueError('Accept the simulated late-fee policy first.')
-                sid=int(d['shop']); lat=float(d['lat']); lon=float(d['lon'])
+                lat=float(d['lat']); lon=float(d['lon'])
                 if not (-90<=lat<=90 and -180<=lon<=180): raise ValueError('Invalid coordinates.')
-                shop=next((s for s in db.nearby(lat,lon) if s['id']==sid),None)
-                if not shop: raise ValueError('Shop is outside the current 5 km area.')
+                nearby={s['id']:s for s in db.nearby(lat,lon)}
+                raw=[d] if self.path=='/api/reserve' else d['groups']
+                if not isinstance(raw,list) or not raw: raise ValueError('Choose at least one store.')
+                groups=[]
+                for entry in raw:
+                    sid=int(entry['shop']); shop=nearby.get(sid)
+                    if not shop: raise ValueError('Shop is outside the current 5 km area.')
+                    groups.append((sid,{int(k):v for k,v in entry['basket'].items()},shop['distance']))
                 cancel=d.get('cancel_pending',[])
                 if not isinstance(cancel,list) or any(not isinstance(k,str) for k in cancel): raise ValueError('Invalid cancellation confirmation.')
-                code=db.reserve(CUSTOMER,sid,{int(k):v for k,v in d['basket'].items()},shop['distance'],t,cancel_pending=cancel); self.send({'code':code})
+                codes=db.reserve_many(CUSTOMER,groups,t,cancel_pending=cancel)
+                self.send({'code':codes[0]} if self.path=='/api/reserve' else {'codes':codes})
             elif self.path=='/api/action':
                 a=d['action']; db.action(d['code'],a,customer=CUSTOMER if a=='customer_cancel' else None,shop=int(d['shop']) if a!='customer_cancel' else None,clock=t); self.send({'ok':True})
             elif self.path=='/api/stock':
