@@ -11,7 +11,9 @@ DB = Path(__file__).with_name('picklocal_v4.sqlite3')
 GRACE = 10
 WALK_KMH = 4
 LATE_RATE = 1
-PENDING_LIMIT = 30
+LATE_WAIT = 20
+RESPONSE_LIMIT = 10
+PENDING_LIMIT = RESPONSE_LIMIT
 DEMO_CENTER = (28.545, 77.273)
 
 def now():
@@ -51,12 +53,16 @@ def travel_minutes(km):
 
 def late_fee(deadline, clock):
     if not deadline: return 0
-    return max(0, int((clock-datetime.fromisoformat(deadline)).total_seconds()//60))*LATE_RATE
+    return min(LATE_WAIT, max(0, int((clock-datetime.fromisoformat(deadline)).total_seconds()//60)))*LATE_RATE
 
 def expire_locked(c, clock):
     for r in c.execute("SELECT * FROM orders WHERE status='Pending'").fetchall():
         if clock >= datetime.fromisoformat(r['created']) + timedelta(minutes=PENDING_LIMIT):
             finish_locked(c,r['code'],'Expired — no response')
+    for r in c.execute("SELECT * FROM orders WHERE status='Accepted'").fetchall():
+        if r['deadline'] and clock >= datetime.fromisoformat(r['deadline']) + timedelta(minutes=LATE_WAIT):
+            finish_locked(c,r['code'],'Expired — pickup missed')
+            c.execute('UPDATE orders SET final_fee=? WHERE code=?',(LATE_WAIT*LATE_RATE,r['code']))
 
 def finish_locked(c, code, status):
     for line in c.execute('SELECT * FROM lines WHERE code=?',(code,)).fetchall():
@@ -83,7 +89,7 @@ def nearby(lat,lon,query='',category='All categories'):
         if products: results.append(dict(s, distance=d, products=products))
     return sorted(results,key=lambda s:s['distance'])
 
-def reserve(customer,shop,basket,km,clock=None):
+def reserve(customer,shop,basket,km,clock=None,cancel_pending=()):
     clock=clock or now()
     if not basket or any(type(q)!=int or q<=0 for q in basket.values()): raise ValueError('Choose at least one valid item.')
     if not 0<=km<=5: raise ValueError('Shop must be within 5 km.')
@@ -95,6 +101,18 @@ def reserve(customer,shop,basket,km,clock=None):
             p=c.execute('SELECT * FROM products WHERE id=? AND shop=?',(pid,shop)).fetchone()
             if not p or p['stock']<q: raise ValueError('Stock changed. Refresh and try again.')
             items.append((p,q))
+        # Check and replace overlapping active orders under the same write lock.
+        # Match catalogue names across shops (not shop-specific product IDs).
+        names={p['name'].strip().casefold() for p,q in items}
+        conflicts={}
+        for r in c.execute("SELECT o.code,o.status,l.name FROM orders o JOIN lines l ON l.code=o.code WHERE o.customer=? AND o.shop<>? AND o.status IN ('Pending','Accepted')",(customer,shop)):
+            if r['name'].strip().casefold() in names: conflicts[r['code']]=r['status']
+        if any(status=='Accepted' for status in conflicts.values()):
+            raise ValueError('A different store has already accepted these items. Check My reservations and contact that vendor before reordering.')
+        if set(cancel_pending)!=set(conflicts):
+            raise ValueError('An overlapping pending order exists (or its status changed). Review My reservations and confirm cancellation before ordering again.')
+        for code in conflicts:
+            finish_locked(c,code,'Cancelled')
         total=sum(p['price']*q for p,q in items)
         code=secrets.token_hex(3).upper()
         c.execute('INSERT INTO orders(code,customer,shop,distance,travel_minutes,total,status,created) VALUES(?,?,?,?,?,?,?,?)',(code,customer,shop,km,travel_minutes(km),total,'Pending',clock.isoformat()))
